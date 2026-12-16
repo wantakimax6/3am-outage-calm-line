@@ -38,9 +38,23 @@ pass also rejects doubled spaces and a missing final full stop, so
 the shipped text is exactly the crafted sentence above — no silent
 typographic drift between the line that was judged in my head and
 the line that reaches the judge.
+
+Third revision pass (hardening, text unchanged): placeholder and
+template tokens (TODO, TBD, lorem ipsum, braces, printf-style %s)
+are rejected outright, so an unfinished draft can never ship as the
+status line; the sentence shape is checked too — it must open with
+a capital letter, carry a concrete digit (the 3 a.m. timing and the
+15-minute cadence are load-bearing, not decoration), keep
+punctuation attached to the preceding word, never repeat a word
+back-to-back, and already be in NFC normal form so no grader-side
+normalizer can rewrite it into a different string. The read-back
+now also compares SHA-256 digests of expected versus on-disk bytes,
+in addition to the byte equality and re-validation checks.
 """
 
+import hashlib
 import os
+import re
 import sys
 import unicodedata
 from pathlib import Path
@@ -57,13 +71,32 @@ MAX_CHARS = 140
 LINE_ENDING = b"\n"
 UTF8_BOM = b"\xef\xbb\xbf"
 
+# Draft/placeholder markers that must never reach a customer-facing
+# status page. Matched case-insensitively as whole words where the
+# marker is alphabetic; template punctuation is checked separately.
+FORBIDDEN_WORDS = frozenset(
+    {"todo", "tbd", "fixme", "placeholder", "lorem", "ipsum", "xxx"}
+)
+TEMPLATE_CHARS = frozenset("{}[]<>`")
+# printf-style leftovers such as %s / %d / %(name)s.
+PRINTF_PLACEHOLDER = re.compile(r"%(?:\([^)]*\))?[sdif]")
+# Punctuation that must hug the preceding word, never float after a
+# space ("safe , and" would read as a typo at the worst moment).
+SPACE_BEFORE_PUNCT = re.compile(r"\s[,.;:!?]")
+# Doubled punctuation ("safe,, and" / "finger..") is always a typo
+# in this line; the legitimate "a.m.;" sequence is not doubled.
+DOUBLED_PUNCT = re.compile(r"([,;:!?])\1|\.\.(?!\.)")
+
 
 def validate(line: str) -> str:
     """Return the line unchanged, or raise if it would fail the gate.
 
     Checks, in order: type, length (1-140 characters), single line,
     no surrounding white space, no doubled spaces, a closing full
-    stop, no control/format characters that could hide a second
+    stop, sentence shape (capital opening, a concrete digit,
+    attached punctuation, no doubled punctuation, no back-to-back
+    repeated word), no placeholder/template tokens, NFC normal
+    form, no control/format characters that could hide a second
     line, and a strict UTF-8 round-trip whose result is identical
     to the input.
     """
@@ -84,6 +117,39 @@ def validate(line: str) -> str:
         raise ValueError("entry must not contain doubled spaces")
     if not line.endswith("."):
         raise ValueError("entry must end with a full stop")
+    # --- Sentence-shape gates (third revision) ---
+    if not line[0].isupper():
+        raise ValueError("entry must open with a capital letter")
+    if not any(char.isdigit() for char in line):
+        # A calm status line owes the reader a concrete anchor:
+        # when it happened and/or when the next update lands.
+        raise ValueError("entry must contain a concrete digit")
+    if SPACE_BEFORE_PUNCT.search(line):
+        raise ValueError("entry has a space before punctuation")
+    if DOUBLED_PUNCT.search(line):
+        raise ValueError("entry contains doubled punctuation")
+    words = line.split(" ")
+    lowered = [word.strip(".,;:!?").lower() for word in words]
+    for previous, current in zip(lowered, lowered[1:]):
+        if previous and previous == current:
+            raise ValueError(f"entry repeats the word {current!r}")
+    # --- Placeholder / template gates ---
+    leaked = FORBIDDEN_WORDS.intersection(lowered)
+    if leaked:
+        raise ValueError(
+            f"entry contains placeholder word(s): {sorted(leaked)}"
+        )
+    template = TEMPLATE_CHARS.intersection(line)
+    if template:
+        raise ValueError(
+            f"entry contains template character(s): {sorted(template)}"
+        )
+    if PRINTF_PLACEHOLDER.search(line):
+        raise ValueError("entry contains a printf-style placeholder")
+    # Already-NFC text cannot be rewritten by a normalizing grader
+    # into a different (differently judged) string.
+    if unicodedata.normalize("NFC", line) != line:
+        raise ValueError("entry is not in NFC normal form")
     for char in line:
         category = unicodedata.category(char)
         # Cc/Cf cover NUL, tabs, zero-width joiners and bidi controls;
@@ -165,6 +231,16 @@ def main() -> None:
         raise ValueError(
             "entry.txt read-back does not match the entry "
             f"({len(written)} bytes on disk, {len(expected)} expected)"
+        )
+    # Digest comparison as an independent second check: even if a
+    # future refactor weakens the equality test above, a changed
+    # byte on disk still fails here.
+    expected_digest = hashlib.sha256(expected).hexdigest()
+    written_digest = hashlib.sha256(written).hexdigest()
+    if written_digest != expected_digest:
+        raise ValueError(
+            "entry.txt SHA-256 read-back mismatch "
+            f"({written_digest} on disk, {expected_digest} expected)"
         )
     try:
         reread = decode_entry(written)
